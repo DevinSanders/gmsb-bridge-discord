@@ -722,22 +722,56 @@ def execute_automerge_if_eligible(
         return False
 
 
+def resolve_pr_number_from_event(event_data: Dict[str, Any]) -> Optional[str]:
+    """Resolve PR number from pull_request or workflow_run event payloads (including forks)."""
+    pr_data = event_data.get("pull_request")
+    if pr_data and pr_data.get("number"):
+        return str(pr_data.get("number"))
+
+    wf_run = event_data.get("workflow_run")
+    if wf_run:
+        prs = wf_run.get("pull_requests") or []
+        if prs and prs[0].get("number"):
+            return str(prs[0].get("number"))
+
+        # Fallback for fork PRs where workflow_run.pull_requests is empty
+        head_sha = wf_run.get("head_sha")
+        head_branch = wf_run.get("head_branch")
+        code, stdout, _ = run_command(
+            ["gh", "pr", "list", "--state", "open", "--json", "number,headRefOid,headRefName"],
+            check=False
+        )
+        if code == 0 and stdout.strip():
+            try:
+                open_prs = json.loads(stdout)
+                for p in open_prs:
+                    if head_sha and p.get("headRefOid") == head_sha:
+                        return str(p.get("number"))
+                for p in open_prs:
+                    if head_branch and p.get("headRefName") == head_branch:
+                        return str(p.get("number"))
+            except Exception:
+                pass
+    return None
+
+
 def main():
     print("=================================================================")
     print("  Antigravity PR Reviewer, Conflict Resolver & Auto-Merge Queue  ")
     print("=================================================================")
 
-    pr_number_str = os.environ.get("PR_NUMBER")
+    pr_number_str = os.environ.get("PR_NUMBER", "").strip()
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
 
     if not pr_number_str and event_path and os.path.exists(event_path):
         with open(event_path, "r", encoding="utf-8") as f:
             event_data = json.load(f)
-            pr_data = event_data.get("pull_request")
-            if pr_data:
-                pr_number_str = str(pr_data.get("number"))
+            pr_number_str = resolve_pr_number_from_event(event_data) or ""
 
     if not pr_number_str:
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
+            print("[INFO] No open pull request matched this workflow_run event. Exiting cleanly.")
+            return
         print("[ERROR] PR_NUMBER environment variable or event data not found.", file=sys.stderr)
         sys.exit(1)
 
